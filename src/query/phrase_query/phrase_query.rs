@@ -78,10 +78,13 @@ impl PhraseQuery {
     /// Transposition is not a special case, in the example above A is moved 1 position and B is
     /// moved 1 position, so the slop is 2.
     ///
-    /// As a result slop works in both directions, so the order of the terms may changed as long as
-    /// they respect the slop.
+    /// Subtracting each term's query offset from its position in the document aligns an exact
+    /// phrase at a single point. The difference between the largest and smallest aligned positions
+    /// must be at most the slop.
     ///
-    /// By default the slop is 0 meaning query terms need to be adjacent.
+    /// Repeated terms require distinct positions. A match consumes one occurrence per
+    /// query slot, so overlapping matches such as "a a" in "a a a" are counted twice.
+    /// By default the slop is 0, preserving the query's relative token offsets.
     pub fn set_slop(&mut self, value: u32) {
         self.slop = value;
     }
@@ -99,6 +102,16 @@ impl PhraseQuery {
             .collect::<Vec<Term>>()
     }
 
+    // Terms are sorted. Validate the relative span before either read path narrows
+    // query offsets to the position format used by postings.
+    fn checked_max_offset(&self) -> crate::Result<usize> {
+        let max_offset = self.phrase_terms.last().unwrap().0;
+        u32::try_from(max_offset - self.phrase_terms[0].0).map_err(|_| {
+            TantivyError::InvalidArgument("PhraseQuery offset exceeds u32::MAX".to_string())
+        })?;
+        Ok(max_offset)
+    }
+
     /// Returns the [`PhraseWeight`] for the given phrase query given a specific `searcher`.
     ///
     /// This function is the same as [`Query::weight()`] except it returns
@@ -107,6 +120,7 @@ impl PhraseQuery {
         &self,
         enable_scoring: EnableScoring<'_>,
     ) -> crate::Result<PhraseWeight> {
+        self.checked_max_offset()?;
         let schema = enable_scoring.schema();
         let field_entry = schema.get_field_entry(self.field);
         let has_positions = field_entry
@@ -189,17 +203,12 @@ impl Query for PhraseQuery {
                 Ok(Bm25Weight::for_terms(statistics, &terms)?.boost_by(context.boost()))
             })
             .transpose()?;
-        let max_offset = self
-            .phrase_terms
-            .iter()
-            .map(|(offset, _)| *offset)
-            .max()
-            .unwrap_or(0);
+        let max_offset = self.checked_max_offset()?;
         Ok(Box::new(PhraseSingleDocumentEvaluator {
             phrase_terms: self.phrase_terms.clone(),
             max_offset,
             adjusted_positions: vec![Vec::new(); self.phrase_terms.len()],
-            matcher: PhraseMatcher::new(self.phrase_terms.len(), self.slop),
+            matcher: PhraseMatcher::for_terms(&self.phrase_terms, self.slop),
             field: self.field,
             has_fieldnorms: field_entry.has_fieldnorms(),
             bm25_weight,
@@ -233,6 +242,10 @@ impl SingleDocumentEvaluator for PhraseSingleDocumentEvaluator {
         document: &dyn SingleDocument,
     ) -> crate::Result<DocumentEvaluation> {
         for (term_index, (offset, term)) in self.phrase_terms.iter().enumerate() {
+            if self.matcher.is_repeated(term_index) {
+                // Later occurrences use the first slot's positions and their own query offset.
+                continue;
+            }
             let Some(term_info) = document.term_info(term) else {
                 return Ok(DocumentEvaluation::NoMatch);
             };
@@ -255,9 +268,7 @@ impl SingleDocumentEvaluator for PhraseSingleDocumentEvaluator {
                 )));
             }
 
-            let position_offset = u32::try_from(self.max_offset - offset).map_err(|_| {
-                TantivyError::InvalidArgument("PhraseQuery offset exceeds u32::MAX".to_string())
-            })?;
+            let position_offset = self.matcher.posting_offset(self.max_offset - offset);
             let adjusted = &mut self.adjusted_positions[term_index];
             adjusted.clear();
             adjusted.reserve(positions.len());
@@ -270,10 +281,10 @@ impl SingleDocumentEvaluator for PhraseSingleDocumentEvaluator {
             }
         }
 
-        let adjusted_positions = &self.adjusted_positions;
+        let adjusted_positions = &mut self.adjusted_positions;
         let load_positions = |index: usize, output: &mut Vec<u32>| {
-            output.clear();
-            output.extend_from_slice(&adjusted_positions[index]);
+            // Each distinct term is loaded at most once per evaluation.
+            std::mem::swap(output, &mut adjusted_positions[index]);
         };
         let Some(bm25_weight) = &self.bm25_weight else {
             return if self.matcher.phrase_exists(load_positions) {

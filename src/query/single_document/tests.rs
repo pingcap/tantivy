@@ -1553,6 +1553,137 @@ fn single_document_phrase_with_slop_score_matches_segment_scorer() -> crate::Res
     Ok(())
 }
 
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn phrase_rejects_an_unrepresentable_offset_span_on_both_paths() {
+    let (schema, field) = text_schema();
+    let term = Term::from_field_text(field, "a");
+    let query = PhraseQuery::new_with_offset(vec![(0, term.clone()), (1usize << 63, term)]);
+    assert!(matches!(
+        query.weight(EnableScoring::disabled_from_schema(&schema)),
+        Err(TantivyError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        query.single_document_evaluator(SingleDocumentEvaluationContext::without_scoring(&schema)),
+        Err(TantivyError::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn phrase_aligns_large_offsets_without_overflowing_postings() -> crate::Result<()> {
+    let (schema, field) = text_schema();
+    let index = Index::create_in_ram(schema.clone());
+    let mut writer: IndexWriter = index.writer_for_tests()?;
+    let mut preparer = preparer_for_fields(&schema, index.tokenizers(), &[field])?;
+    let doc = doc!(field => "x a a b");
+    let prepared = preparer.prepare(&doc)?;
+    writer.add_document(doc)?;
+    writer.commit()?;
+    let searcher = index.reader()?.searcher();
+    let term = |text| Term::from_field_text(field, text);
+    for last in ["a", "b"] {
+        let mut query =
+            PhraseQuery::new_with_offset(vec![(0, term("a")), (u32::MAX as usize, term(last))]);
+        for (slop, expected) in [(0, false), (u32::MAX, true)] {
+            query.set_slop(slop);
+            let scorer = query
+                .weight(EnableScoring::disabled_from_searcher(&searcher))?
+                .scorer(searcher.segment_reader(0), 1.0)?;
+            assert_eq!(scorer.doc() != TERMINATED, expected);
+            let mut evaluator = query.single_document_evaluator(
+                SingleDocumentEvaluationContext::without_scoring(&schema),
+            )?;
+            assert_eq!(
+                evaluator.evaluate(&prepared)? != DocumentEvaluation::NoMatch,
+                expected
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sloppy_phrase_frequencies_match_across_read_paths_and_scoring_modes() -> crate::Result<()> {
+    let (schema, field) = text_schema();
+    let index = Index::create_in_ram(schema.clone());
+    let mut writer: IndexWriter = index.writer_for_tests()?;
+    let mut preparer = preparer_for_fields(&schema, index.tokenizers(), &[field])?;
+    let mut documents = Vec::new();
+    let long_gap = format!("a {}b x c", "x ".repeat(256));
+    // The last document changes posting order for both "a b c" and "d e".
+    for text in ["a x b x c", &long_gap, "r r r", "d d e e", "b d r"] {
+        let doc = doc!(field => text);
+        documents.push(preparer.prepare(&doc)?);
+        writer.add_document(doc)?;
+    }
+    writer.commit()?;
+    let searcher = index.reader()?.searcher();
+
+    // Use explicit phrase frequencies so agreement alone cannot mask a matching or scoring bug.
+    for (phrase, slop, frequencies) in [
+        ("a b c", 1, [0, 0, 0, 0, 0]),
+        ("a b c", 2, [1, 0, 0, 0, 0]),
+        ("a b c", 256, [1, 0, 0, 0, 0]),
+        ("a b c", 257, [1, 1, 0, 0, 0]),
+        ("a b c", u32::MAX, [1, 1, 0, 0, 0]),
+        ("r r", 0, [0, 0, 2, 0, 0]),
+        ("r r", 1, [0, 0, 2, 0, 0]),
+        ("r r r", 1, [0, 0, 1, 0, 0]),
+        ("b d b", 2, [0, 0, 0, 0, 0]),
+        ("d e", 1, [0, 0, 0, 2, 0]),
+    ] {
+        let terms: Vec<_> = phrase
+            .split_whitespace()
+            .map(|word| Term::from_field_text(field, word))
+            .collect();
+        let bm25 = crate::query::Bm25Weight::for_terms(&searcher, &terms)?;
+        let mut query = PhraseQuery::new(terms);
+        query.set_slop(slop);
+        for (scoring, context) in [
+            (
+                EnableScoring::disabled_from_searcher(&searcher),
+                SingleDocumentEvaluationContext::without_scoring(&schema),
+            ),
+            (
+                EnableScoring::enabled_from_searcher(&searcher),
+                SingleDocumentEvaluationContext::with_scoring(&schema, &searcher),
+            ),
+        ] {
+            let mut scorer = query
+                .weight(scoring)?
+                .scorer(searcher.segment_reader(0), 1.0)?;
+            let mut evaluator = query.single_document_evaluator(context)?;
+            for (id, (doc, freq)) in documents.iter().zip(frequencies).enumerate() {
+                let expected = if freq == 0 {
+                    DocumentEvaluation::NoMatch
+                } else if scoring.is_scoring_enabled() {
+                    DocumentEvaluation::Match(bm25.score(doc.fieldnorm_id(field).unwrap(), freq))
+                } else {
+                    DocumentEvaluation::Match(1.0)
+                };
+                let indexed = if scorer.doc() == id as u32 {
+                    let score = scorer.score();
+                    scorer.advance();
+                    DocumentEvaluation::Match(score)
+                } else {
+                    DocumentEvaluation::NoMatch
+                };
+                assert_eq!(
+                    indexed, expected,
+                    "segment: {phrase}, slop={slop}, doc={id}"
+                );
+                assert_eq!(
+                    evaluator.evaluate(doc)?,
+                    expected,
+                    "single: {phrase}, slop={slop}, doc={id}"
+                );
+            }
+            assert_eq!(scorer.doc(), TERMINATED);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn unsupported_query_includes_query_path() {
     let (schema, field) = text_schema();

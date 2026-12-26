@@ -1,21 +1,28 @@
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use crate::docset::{DocSet, TERMINATED};
 use crate::fieldnorm::FieldNormReader;
 use crate::postings::Postings;
 use crate::query::bm25::Bm25Weight;
 use crate::query::{Intersection, Scorer};
-use crate::{DocId, Score};
+use crate::{DocId, Score, Term};
 
 struct PostingsWithOffset<TPostings> {
     offset: u32,
+    ordinal: usize,
     postings: TPostings,
 }
 
 impl<TPostings: Postings> PostingsWithOffset<TPostings> {
-    pub fn new(segment_postings: TPostings, offset: u32) -> PostingsWithOffset<TPostings> {
+    fn new(
+        segment_postings: TPostings,
+        offset: u32,
+        ordinal: usize,
+    ) -> PostingsWithOffset<TPostings> {
         PostingsWithOffset {
             offset,
+            ordinal,
             postings: segment_postings,
         }
     }
@@ -58,10 +65,7 @@ pub(crate) struct PhraseMatcher {
     // allocations; consequently, capacity tracks the largest document seen by this matcher.
     left_positions: Vec<u32>,
     right_positions: Vec<u32>,
-    slop: u32,
-    left_slops: Vec<u8>,
-    positions_buffer: Vec<u32>,
-    slops_buffer: Vec<u8>,
+    window: Option<PositionWindow>,
 }
 
 /// Returns true if and only if the two sorted arrays contain a common element
@@ -142,271 +146,162 @@ fn intersection(left: &mut Vec<u32>, right: &[u32]) {
     left.truncate(count);
 }
 
-/// Intersect twos sorted arrays `left` and `right` and outputs the
-/// resulting array in left_positions if update_left is true.
-///
-/// Condition for match is that the distance between left and right is less than or equal to `slop`.
-///
-/// Returns the length of the intersection
-#[inline]
-fn intersection_count_with_slop(
-    left_positions: &mut Vec<u32>,
-    right_positions: &[u32],
-    slop: u32,
-    update_left: bool,
-) -> usize {
-    let mut left_index = 0;
-    let mut right_index = 0;
-    let mut count = 0;
-    let left_len = left_positions.len();
-    let right_len = right_positions.len();
-    while left_index < left_len && right_index < right_len {
-        let left_val = left_positions[left_index];
-        let right_val = right_positions[right_index];
-
-        let distance = left_val.abs_diff(right_val);
-        if distance <= slop {
-            while left_index + 1 < left_len {
-                // there could be a better match
-                let next_left_val = left_positions[left_index + 1];
-                if next_left_val > right_val {
-                    // the next value is outside the range, so current one is the best.
-                    break;
-                }
-                // the next value is better.
-                left_index += 1;
-            }
-
-            // store the match in left.
-            if update_left {
-                left_positions[count] = right_val;
-            }
-            count += 1;
-            left_index += 1;
-            right_index += 1;
-        } else if left_val < right_val {
-            left_index += 1;
-        } else {
-            right_index += 1;
-        }
-    }
-    if update_left {
-        left_positions.truncate(count);
-    }
-
-    count
+/// Each slot aligns raw positions by its own query offset, even when several
+/// occurrences of one term share a single posting list.
+struct Slot {
+    posting: usize,
+    first: usize,
+    previous: Option<usize>,
+    shift: i64,
 }
 
-fn intersection_exists_with_slop(
-    left_positions: &[u32],
-    right_positions: &[u32],
-    slop: u32,
-) -> bool {
-    let mut left_index = 0;
-    let mut right_index = 0;
-    let left_len = left_positions.len();
-    let right_len = right_positions.len();
-    while left_index < left_len && right_index < right_len {
-        let left_val = left_positions[left_index];
-        let right_val = right_positions[right_index];
-        let distance = left_val.abs_diff(right_val);
-        if distance <= slop {
-            return true;
-        } else if left_val < right_val {
-            left_index += 1;
-        } else {
-            right_index += 1;
-        }
-    }
-    false
+struct PositionWindow {
+    slots: Vec<Slot>,
+    positions: Vec<Vec<u32>>,
+    cursors: Vec<usize>,
+    slop: i64,
 }
 
-/// Intersection variant for multi term searches that keeps track of slop so far.
-///
-/// In contrast to the regular algorithm this solves some issues:
-/// - Keep track of the slop so far. Slop is a budget that is spent on the distance between terms.
-/// - When encountering a match between two positions, which position is the best match is unclear
-/// and depends on intersections afterwards, therefore this algorithm keeps left and right as
-/// matches, but only counts one.
-///
-/// This algorithm may return an incorrect count in some cases (e.g. left, right expansion and is
-/// then matches both on the following term.)
-/// I think to fix this we would need to iterate all positions simultaneously,
-/// but not sure if that's worth it. (It may be considerable slower - untested)
-///
-/// left_slops is allowed to be empty, which equals to a slop of 0 so far.
-#[inline]
-fn intersection_count_with_carrying_slop(
-    left_positions: &mut Vec<u32>,
-    left_slops: &mut Vec<u8>,
-    right_positions: &[u32],
-    max_slop: u32,
-    update_left: bool,
-    positions_buffer: &mut Vec<u32>,
-    slops_buffer: &mut Vec<u8>,
-) -> u32 {
-    let mut left_index = 0;
-    let mut right_index = 0;
-    let mut count = 0;
-
-    if left_positions.is_empty() || right_positions.is_empty() {
-        if update_left {
-            left_positions.clear();
-            left_slops.clear();
+impl PositionWindow {
+    fn new(num_terms: usize, slop: u32) -> Self {
+        let slots = (0..num_terms)
+            .map(|i| Slot {
+                posting: i,
+                first: i,
+                previous: None,
+                shift: 0,
+            })
+            .collect();
+        Self {
+            slots,
+            positions: vec![Vec::new(); num_terms],
+            cursors: vec![0; num_terms],
+            slop: i64::from(slop),
         }
-        return 0;
     }
 
-    let add_val = |val: (u8, u32), new_left: &mut Vec<u32>, new_slops: &mut Vec<u8>| {
-        if update_left {
-            let pos_exists = new_left.last().map(|v| *v == val.1).unwrap_or(false);
-            if pos_exists {
-                let last_slop = new_slops.last_mut().unwrap();
-                *last_slop = (*last_slop).min(val.0);
-            } else {
-                new_left.push(val.1);
-                new_slops.push(val.0);
+    /// A common window of aligned positions budgets gaps across the entire phrase.
+    /// Shifting a pair of adjacent terms past one another costs two positions.
+    /// Each cursor advances monotonically, independently of posting-list order.
+    fn count(&mut self, mut load: impl FnMut(usize, &mut Vec<u32>), stop_at_first: bool) -> u32 {
+        for (i, slot) in self.slots.iter().enumerate() {
+            if slot.previous.is_none() {
+                load(slot.posting, &mut self.positions[i]);
             }
         }
-    };
-    loop {
-        let left_val = left_positions[left_index];
-        let slop_so_far = left_slops.get(left_index).cloned().unwrap_or(0);
-        let right_val = right_positions[right_index];
-
-        let distance = slop_so_far as u32 + left_val.abs_diff(right_val);
-        if distance <= max_slop {
-            let (smaller_val, larger_val, mut smaller_val_idx, smaller_val_positions) =
-                if left_val < right_val {
-                    (left_val, right_val, left_index, left_positions.as_slice())
-                } else {
-                    (right_val, left_val, right_index, right_positions)
-                };
-
-            let mut new_slop = distance;
-            add_val(
-                (new_slop as u8, smaller_val),
-                positions_buffer,
-                slops_buffer,
-            );
-            while smaller_val_idx + 1 < smaller_val_positions.len() {
-                // there could be a better match
-                let next_val = smaller_val_positions[smaller_val_idx + 1];
-                if next_val > larger_val {
-                    // the next value is outside the range, so current one is the best.
-                    break;
+        self.cursors.fill(0);
+        let mut count = 0;
+        let mut lower = 0i64;
+        loop {
+            let mut min = i64::MAX;
+            let mut max = i64::MIN;
+            for (i, slot) in self.slots.iter().enumerate() {
+                let positions = &self.positions[slot.first];
+                let mut required = lower - slot.shift;
+                if let Some(previous) = slot.previous {
+                    // A document position cannot satisfy two occurrences of a term.
+                    let prev = self.cursors[previous];
+                    required = required.max(i64::from(positions[prev]) + 1);
+                    self.cursors[i] = self.cursors[i].max(prev + 1);
                 }
-                let distance = next_val.abs_diff(larger_val);
-
-                // the next value is better.
-                smaller_val_idx += 1;
-                // better slop
-                new_slop = slop_so_far as u32 + distance;
-                add_val((new_slop as u8, next_val), positions_buffer, slops_buffer);
+                let cursor = &mut self.cursors[i];
+                loop {
+                    let Some(&position) = positions.get(*cursor) else {
+                        return count;
+                    };
+                    if i64::from(position) >= required {
+                        let aligned = i64::from(position) + slot.shift;
+                        min = min.min(aligned);
+                        max = max.max(aligned);
+                        break;
+                    }
+                    *cursor += 1;
+                }
             }
-
-            add_val((new_slop as u8, larger_val), positions_buffer, slops_buffer);
-            count += 1;
-            left_index += 1;
-            right_index += 1;
-        } else if left_val < right_val {
-            left_index += 1;
-        } else {
-            right_index += 1;
-        }
-
-        if left_index >= left_positions.len() || right_index >= right_positions.len() {
-            // finish rest
-            if left_index >= left_positions.len() {
-                let left_val = *left_positions.last().unwrap();
-                let slop_so_far: u8 = *left_slops.last().unwrap_or(&0);
-                for right_val in &right_positions[right_index..] {
-                    let new_slop = left_val.abs_diff(*right_val) + slop_so_far as u32;
-                    if new_slop <= max_slop {
-                        add_val((new_slop as u8, *right_val), positions_buffer, slops_buffer);
-                    }
+            // Positions below this bound can never fit because the right edge only grows.
+            lower = max - self.slop;
+            if min >= lower {
+                if stop_at_first {
+                    return 1;
                 }
-            } else {
-                let right_val = *right_positions.last().unwrap();
-                for left_idx in left_index..left_positions.len() {
-                    let left_val = left_positions[left_idx];
-                    let slop_so_far = *left_slops.get(left_idx).unwrap_or(&0);
-                    let new_slop = left_val.abs_diff(right_val) + slop_so_far as u32;
-                    if new_slop <= max_slop {
-                        add_val((new_slop as u8, left_val), positions_buffer, slops_buffer);
-                    }
+                count += 1;
+                // Consume each slot once. Overlaps such as "a a" in "a a a" still count.
+                for cursor in &mut self.cursors {
+                    *cursor += 1;
                 }
-            };
-
-            break;
+            }
         }
     }
-    if update_left {
-        std::mem::swap(left_positions, positions_buffer);
-        std::mem::swap(left_slops, slops_buffer);
-        positions_buffer.clear();
-        slops_buffer.clear();
-    }
-
-    count
 }
 
 impl PhraseMatcher {
     pub(crate) fn new(num_terms: usize, slop: u32) -> Self {
         PhraseMatcher {
             num_terms,
-            left_positions: Vec::with_capacity(100),
-            right_positions: Vec::with_capacity(100),
-            slop,
-            left_slops: Vec::with_capacity(100),
-            slops_buffer: Vec::with_capacity(100),
-            positions_buffer: Vec::with_capacity(100),
+            left_positions: Vec::new(),
+            right_positions: Vec::new(),
+            window: (slop > 0).then(|| PositionWindow::new(num_terms, slop)),
         }
+    }
+
+    pub(crate) fn for_terms(terms: &[(usize, Term)], slop: u32) -> Self {
+        let mut matcher = Self::new(terms.len(), slop);
+        let mut seen = HashMap::with_capacity(terms.len());
+        let max_offset = terms.last().unwrap().0;
+        // Custom gaps can be as wide as u32::MAX. Align them in i64, outside the
+        // posting decoder, so adding the offset cannot wrap a document position.
+        if matcher.window.is_none() && max_offset - terms[0].0 > terms.len() - 1 {
+            matcher.window = Some(PositionWindow::new(terms.len(), slop));
+        }
+        for (i, (_, term)) in terms.iter().enumerate() {
+            if let Some(previous) = seen.insert(term, i) {
+                let window = matcher
+                    .window
+                    .get_or_insert_with(|| PositionWindow::new(terms.len(), slop));
+                let first = window.slots[previous].first;
+                let slot = &mut window.slots[i];
+                slot.first = first;
+                slot.previous = Some(previous);
+            }
+        }
+        if let Some(window) = &mut matcher.window {
+            for (slot, (offset, _)) in window.slots.iter_mut().zip(terms) {
+                slot.shift = (max_offset - offset) as i64;
+            }
+        }
+        matcher
+    }
+
+    /// Only the exact intersection path reads pre-aligned postings.
+    pub(crate) fn posting_offset(&self, offset: usize) -> u32 {
+        if self.window.is_some() {
+            0
+        } else {
+            offset as u32
+        }
+    }
+
+    pub(crate) fn is_repeated(&self, i: usize) -> bool {
+        matches!(&self.window, Some(window) if window.slots[i].previous.is_some())
     }
 
     pub(crate) fn phrase_exists(
         &mut self,
-        mut load_positions: impl FnMut(usize, &mut Vec<u32>),
+        load_positions: impl FnMut(usize, &mut Vec<u32>),
     ) -> bool {
-        self.compute_phrase_match(&mut load_positions);
-        if self.has_slop() {
-            intersection_exists_with_slop(
-                &self.left_positions,
-                &self.right_positions[..],
-                self.slop,
-            )
-        } else {
-            intersection_exists(&self.left_positions, &self.right_positions[..])
+        if let Some(window) = &mut self.window {
+            return window.count(load_positions, true) != 0;
         }
+        self.compute_phrase_match(load_positions);
+        intersection_exists(&self.left_positions, &self.right_positions)
     }
 
-    pub(crate) fn phrase_count(
-        &mut self,
-        mut load_positions: impl FnMut(usize, &mut Vec<u32>),
-    ) -> u32 {
-        self.compute_phrase_match(&mut load_positions);
-        if self.has_slop() {
-            if self.num_terms > 2 {
-                intersection_count_with_carrying_slop(
-                    &mut self.left_positions,
-                    &mut self.left_slops,
-                    &self.right_positions[..],
-                    self.slop,
-                    false,
-                    &mut self.positions_buffer,
-                    &mut self.slops_buffer,
-                )
-            } else {
-                intersection_count_with_slop(
-                    &mut self.left_positions,
-                    &self.right_positions[..],
-                    self.slop,
-                    false,
-                ) as u32
-            }
-        } else {
-            intersection_count(&self.left_positions, &self.right_positions[..]) as u32
+    pub(crate) fn phrase_count(&mut self, load_positions: impl FnMut(usize, &mut Vec<u32>)) -> u32 {
+        if let Some(window) = &mut self.window {
+            return window.count(load_positions, false);
         }
+        self.compute_phrase_match(load_positions);
+        intersection_count(&self.left_positions, &self.right_positions) as u32
     }
 
     pub(crate) fn get_intersection(&mut self) -> &[u32] {
@@ -414,71 +309,44 @@ impl PhraseMatcher {
         &self.left_positions
     }
 
-    fn compute_phrase_match(&mut self, load_positions: &mut impl FnMut(usize, &mut Vec<u32>)) {
+    fn compute_phrase_match(&mut self, mut load_positions: impl FnMut(usize, &mut Vec<u32>)) {
         load_positions(0, &mut self.left_positions);
-        if self.has_slop() {
-            self.left_slops.clear();
-        }
         for i in 1..self.num_terms - 1 {
             load_positions(i, &mut self.right_positions);
-            if self.has_slop() {
-                if self.num_terms > 2 {
-                    intersection_count_with_carrying_slop(
-                        &mut self.left_positions,
-                        &mut self.left_slops,
-                        &self.right_positions[..],
-                        self.slop,
-                        true,
-                        &mut self.positions_buffer,
-                        &mut self.slops_buffer,
-                    );
-                } else {
-                    intersection_count_with_slop(
-                        &mut self.left_positions,
-                        &self.right_positions[..],
-                        self.slop,
-                        true,
-                    );
-                }
-            } else {
-                intersection(&mut self.left_positions, &self.right_positions);
-            }
+            intersection(&mut self.left_positions, &self.right_positions);
             if self.left_positions.is_empty() {
                 return;
             }
         }
         load_positions(self.num_terms - 1, &mut self.right_positions);
     }
-
-    fn has_slop(&self) -> bool {
-        self.slop > 0
-    }
 }
 
 impl<TPostings: Postings> PhraseScorer<TPostings> {
-    // If similarity_weight is None, then scoring is disabled.
-    pub fn new(
+    pub(crate) fn new_with_offset(
         term_postings: Vec<(usize, TPostings)>,
         similarity_weight_opt: Option<Bm25Weight>,
         fieldnorm_reader: FieldNormReader,
         slop: u32,
-    ) -> PhraseScorer<TPostings> {
-        Self::new_with_offset(
+        offset: usize,
+    ) -> Self {
+        let matcher = PhraseMatcher::new(term_postings.len(), slop);
+        Self::with_matcher(
             term_postings,
             similarity_weight_opt,
             fieldnorm_reader,
-            slop,
-            0,
+            matcher,
+            offset,
         )
     }
 
-    pub(crate) fn new_with_offset(
+    pub(crate) fn with_matcher(
         term_postings_with_offset: Vec<(usize, TPostings)>,
         similarity_weight_opt: Option<Bm25Weight>,
         fieldnorm_reader: FieldNormReader,
-        slop: u32,
+        mut matcher: PhraseMatcher,
         offset: usize,
-    ) -> PhraseScorer<TPostings> {
+    ) -> Self {
         let max_offset = term_postings_with_offset
             .iter()
             .map(|&(offset, _)| offset)
@@ -488,13 +356,26 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
         let num_docsets = term_postings_with_offset.len();
         let postings_with_offsets = term_postings_with_offset
             .into_iter()
-            .map(|(offset, postings)| {
-                PostingsWithOffset::new(postings, (max_offset - offset) as u32)
+            .enumerate()
+            .map(|(ordinal, (offset, postings))| {
+                PostingsWithOffset::new(
+                    postings,
+                    matcher.posting_offset(max_offset - offset),
+                    ordinal,
+                )
             })
             .collect::<Vec<_>>();
+        let mut intersection_docset = Intersection::new(postings_with_offsets);
+        // Intersection sorts by document frequency. Keep the windows in query order.
+        if let Some(window) = &mut matcher.window {
+            for posting in 0..num_docsets {
+                let ordinal = intersection_docset.docset_mut_specialized(posting).ordinal;
+                window.slots[ordinal].posting = posting;
+            }
+        }
         let mut scorer = PhraseScorer {
-            intersection_docset: Intersection::new(postings_with_offsets),
-            matcher: PhraseMatcher::new(num_docsets, slop),
+            intersection_docset,
+            matcher,
             phrase_count: 0u32,
             similarity_weight_opt,
             fieldnorm_reader,
@@ -575,21 +456,11 @@ mod tests {
     use super::*;
 
     fn test_intersection_sym(left: &[u32], right: &[u32], expected: &[u32]) {
-        test_intersection_aux(left, right, expected, 0);
-        test_intersection_aux(right, left, expected, 0);
-    }
-
-    fn test_intersection_aux(left: &[u32], right: &[u32], expected: &[u32], slop: u32) {
-        let mut left_vec = Vec::from(left);
-        if slop == 0 {
-            assert_eq!(intersection_count(&left_vec, right), expected.len());
-            intersection(&mut left_vec, right);
-            assert_eq!(&left_vec, expected);
-        } else {
-            let mut right_vec = Vec::from(right);
-            let right_mut = &mut right_vec[..];
-            intersection_count_with_slop(&mut left_vec, right_mut, slop, true);
-            assert_eq!(&left_vec, expected);
+        for (a, b) in [(left, right), (right, left)] {
+            let mut positions = a.to_vec();
+            assert_eq!(intersection_count(a, b), expected.len());
+            intersection(&mut positions, b);
+            assert_eq!(positions, expected);
         }
     }
 
@@ -601,91 +472,45 @@ mod tests {
         test_intersection_sym(&[5, 7], &[1, 5, 10, 12], &[5]);
         test_intersection_sym(&[1, 5, 6, 9, 10, 12], &[6, 8, 9, 12], &[6, 9, 12]);
     }
+    fn check_window(lists: &[&[u32]], slop: u32, expected: u32) {
+        let mut matcher = PhraseMatcher::new(lists.len(), slop);
+        let load = |i: usize, output: &mut Vec<u32>| {
+            output.clear();
+            output.extend_from_slice(lists[i]);
+        };
+        assert_eq!(matcher.phrase_count(load), expected);
+        assert_eq!(matcher.phrase_exists(load), expected != 0);
+    }
+
     #[test]
     fn test_slop() {
-        // The slop is not symmetric. It does not allow for the phrase to be out of order.
-        test_intersection_aux(&[1], &[2], &[2], 1);
-        test_intersection_aux(&[1], &[3], &[], 1);
-        test_intersection_aux(&[1], &[3], &[3], 2);
-        test_intersection_aux(&[], &[2], &[], 100000);
-        test_intersection_aux(&[5, 7, 11], &[1, 5, 10, 12], &[5, 10], 1);
-        test_intersection_aux(&[1, 5, 6, 9, 10, 12], &[6, 8, 9, 12], &[6, 8, 9, 12], 1);
-        test_intersection_aux(&[1, 5, 6, 9, 10, 12], &[6, 8, 9, 12], &[6, 8, 9, 12], 10);
-        test_intersection_aux(&[1, 3, 5], &[2, 4, 6], &[2, 4, 6], 1);
-        test_intersection_aux(&[1, 3, 5], &[2, 4, 6], &[], 0);
-    }
-
-    fn test_merge(left: &[u32], right: &[u32], expected_left: &[u32], slop: u32) {
-        let mut left_vec = Vec::from(left);
-        let mut right_vec = Vec::from(right);
-        let right_mut = &mut right_vec[..];
-        intersection_count_with_slop(&mut left_vec, right_mut, slop, true);
-        assert_eq!(&left_vec, expected_left);
-    }
-
-    #[test]
-    fn test_merge_slop() {
-        test_merge(&[1, 2], &[1], &[1], 1);
-        test_merge(&[3], &[4], &[4], 2);
-        test_merge(&[3], &[4], &[4], 2);
-        test_merge(&[1, 5, 6, 9, 10, 12], &[6, 8, 9, 12], &[6, 8, 9, 12], 10);
-    }
-
-    fn test_carry_slop_intersection_aux(
-        right: &[&[u32]],
-        expected: &[(u8, u32)],
-        slop: u32,
-        expected_count: u32,
-    ) {
-        let mut left_vec = right[0].to_vec();
-        let mut slops = vec![0; left_vec.len()];
-        let mut count = 0;
-        for right in &right[1..] {
-            count = intersection_count_with_carrying_slop(
-                &mut left_vec,
-                &mut slops,
-                right,
-                slop,
-                true,
-                &mut Vec::new(),
-                &mut Vec::new(),
-            );
+        check_window(&[&[1], &[2]], 1, 1);
+        check_window(&[&[1], &[3]], 1, 0);
+        check_window(&[&[1], &[3]], 2, 1);
+        check_window(&[&[], &[2]], 100000, 0);
+        check_window(&[&[5, 7, 11], &[1, 5, 10, 12]], 1, 2);
+        for slop in [1, 10] {
+            check_window(&[&[1, 5, 6, 9, 10, 12], &[6, 8, 9, 12]], slop, 4);
         }
-        let out: Vec<(u8, u32)> = slops
-            .iter()
-            .cloned()
-            .zip(left_vec.iter().cloned())
-            .collect();
-        assert_eq!(&out, expected);
-        assert_eq!(count, expected_count);
+        check_window(&[&[1, 3, 5], &[2, 4, 6]], 1, 3);
+        check_window(&[&[1, 3, 5], &[2, 4, 6]], 0, 0);
+        check_window(&[&[1, 2], &[1]], 1, 1);
+        check_window(&[&[3], &[4]], 2, 1);
+        check_window(&[&[11], &[10, 12]], 1, 1);
+        check_window(&[&[10, 12], &[11]], 1, 1);
+        check_window(&[&[0, 1], &[1, 2]], 1, 2);
     }
 
     #[test]
-    fn test_carry_slop_intersection() {
-        test_carry_slop_intersection_aux(&[&[1], &[]], &[], 1, 0);
-        test_carry_slop_intersection_aux(&[&[1], &[2]], &[(1, 1), (1, 2)], 1, 1);
-        test_carry_slop_intersection_aux(&[&[1], &[3]], &[], 1, 0);
-        test_carry_slop_intersection_aux(&[&[1], &[2]], &[(1, 1), (1, 2)], 1, 1);
-
-        // The order may still matter
-        test_carry_slop_intersection_aux(&[&[1], &[2], &[2]], &[(1, 2)], 1, 1);
-        test_carry_slop_intersection_aux(&[&[2], &[1], &[2]], &[(1, 2)], 1, 1);
-        test_carry_slop_intersection_aux(&[&[2], &[2], &[1]], &[(1, 1), (1, 2)], 1, 1);
-
-        test_carry_slop_intersection_aux(&[&[2], &[2], &[1], &[2]], &[(1, 2)], 1, 1);
-        test_carry_slop_intersection_aux(&[&[1], &[2], &[2], &[2]], &[(1, 2)], 1, 1);
-
-        test_carry_slop_intersection_aux(&[&[1], &[2], &[1]], &[(1, 1)], 1, 1);
-
-        test_carry_slop_intersection_aux(&[&[11], &[10, 12]], &[(1, 10), (1, 11), (1, 12)], 1, 1);
-        test_carry_slop_intersection_aux(&[&[10, 12], &[11]], &[(1, 10), (1, 11), (1, 12)], 1, 1);
-
-        test_carry_slop_intersection_aux(
-            &[&[5, 7, 11], &[1, 5, 10, 12]],
-            &[(0, 5), (1, 10), (1, 11), (1, 12)],
-            1,
-            2,
-        );
+    fn test_multi_term_slop_is_independent_of_posting_order() {
+        check_window(&[&[1], &[2], &[2]], 1, 1);
+        check_window(&[&[2], &[1], &[2]], 1, 1);
+        check_window(&[&[2], &[2], &[1]], 1, 1);
+        check_window(&[&[2], &[2], &[1], &[2]], 1, 1);
+        check_window(&[&[1], &[2], &[2], &[2]], 1, 1);
+        check_window(&[&[1], &[2], &[1]], 1, 1);
+        check_window(&[&[1], &[3], &[2]], 1, 0);
+        check_window(&[&[1], &[3], &[2]], 2, 1);
     }
 }
 
@@ -696,29 +521,19 @@ mod bench {
 
     use super::*;
 
-    #[bench]
-    fn bench_intersection_short_slop_carrying(b: &mut Bencher) {
-        let mut left = Vec::new();
-        let mut left_slops = Vec::new();
-        let mut buffer = Vec::new();
-        let mut slop_buffer = Vec::new();
+    fn bench_window(b: &mut Bencher, lists: &[&[u32]]) {
+        let mut matcher = PhraseMatcher::new(lists.len(), 2);
         b.iter(|| {
-            left.clear();
-            left.extend_from_slice(&[1, 5, 10, 12]);
-            left_slops.extend_from_slice(&[0, 0, 0, 0]);
-            let right = [5, 7];
-            intersection(&mut left, &right);
-
-            intersection_count_with_carrying_slop(
-                &mut left,
-                &mut left_slops,
-                &right,
-                2,
-                true,
-                &mut buffer,
-                &mut slop_buffer,
-            )
+            matcher.phrase_count(|i, output| {
+                output.clear();
+                output.extend_from_slice(lists[i]);
+            })
         });
+    }
+
+    #[bench]
+    fn bench_intersection_short_slop(b: &mut Bencher) {
+        bench_window(b, &[&[1, 5, 10, 12], &[5, 7], &[6, 10]]);
     }
 
     #[bench]
@@ -733,44 +548,15 @@ mod bench {
     }
 
     #[bench]
-    fn bench_intersection_medium_slop_carrying(b: &mut Bencher) {
-        let mut left = Vec::new();
-        let mut left_slops: Vec<u8> = Vec::new();
-        let mut buffer = Vec::new();
-        let mut slop_buffer = Vec::new();
-        let left_data: Vec<u32> = (0..100).collect();
-        let left_slop_data: Vec<u8> = (0..100).map(|_| 0).collect();
-
-        b.iter(|| {
-            left.clear();
-            left.extend_from_slice(&left_data);
-            left_slops.clear();
-            left_slops.extend_from_slice(&left_slop_data);
-            let right = [5, 7, 55, 200];
-
-            intersection_count_with_carrying_slop(
-                &mut left,
-                &mut left_slops,
-                &right,
-                2,
-                true,
-                &mut buffer,
-                &mut slop_buffer,
-            )
-        });
+    fn bench_intersection_medium_slop(b: &mut Bencher) {
+        let data: Vec<u32> = (0..100).collect();
+        bench_window(b, &[&data, &[5, 7, 55, 200]]);
     }
 
     #[bench]
-    fn bench_intersection_medium_slop(b: &mut Bencher) {
-        let mut left = Vec::new();
-        let left_data: Vec<u32> = (0..100).collect();
-
-        b.iter(|| {
-            left.clear();
-            left.extend_from_slice(&left_data);
-            let right = [5, 7, 55, 200];
-            intersection_count_with_slop(&mut left, &right[..], 2, true) as u32
-        });
+    fn bench_intersection_medium_multi_term_slop(b: &mut Bencher) {
+        let data: Vec<u32> = (0..100).collect();
+        bench_window(b, &[&data, &[5, 7, 55, 200], &[8, 10, 56]]);
     }
 
     #[bench]
