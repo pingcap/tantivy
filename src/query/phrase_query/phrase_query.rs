@@ -102,6 +102,16 @@ impl PhraseQuery {
             .collect::<Vec<Term>>()
     }
 
+    // Terms are sorted. Validate the relative span before either read path narrows
+    // query offsets to the position format used by postings.
+    fn checked_max_offset(&self) -> crate::Result<usize> {
+        let max_offset = self.phrase_terms.last().unwrap().0;
+        u32::try_from(max_offset - self.phrase_terms[0].0).map_err(|_| {
+            TantivyError::InvalidArgument("PhraseQuery offset exceeds u32::MAX".to_string())
+        })?;
+        Ok(max_offset)
+    }
+
     /// Returns the [`PhraseWeight`] for the given phrase query given a specific `searcher`.
     ///
     /// This function is the same as [`Query::weight()`] except it returns
@@ -110,6 +120,7 @@ impl PhraseQuery {
         &self,
         enable_scoring: EnableScoring<'_>,
     ) -> crate::Result<PhraseWeight> {
+        self.checked_max_offset()?;
         let schema = enable_scoring.schema();
         let field_entry = schema.get_field_entry(self.field);
         let has_positions = field_entry
@@ -192,12 +203,7 @@ impl Query for PhraseQuery {
                 Ok(Bm25Weight::for_terms(statistics, &terms)?.boost_by(context.boost()))
             })
             .transpose()?;
-        let max_offset = self
-            .phrase_terms
-            .iter()
-            .map(|(offset, _)| *offset)
-            .max()
-            .unwrap_or(0);
+        let max_offset = self.checked_max_offset()?;
         Ok(Box::new(PhraseSingleDocumentEvaluator {
             phrase_terms: self.phrase_terms.clone(),
             max_offset,
@@ -262,9 +268,7 @@ impl SingleDocumentEvaluator for PhraseSingleDocumentEvaluator {
                 )));
             }
 
-            let position_offset = u32::try_from(self.max_offset - offset).map_err(|_| {
-                TantivyError::InvalidArgument("PhraseQuery offset exceeds u32::MAX".to_string())
-            })?;
+            let position_offset = self.matcher.posting_offset(self.max_offset - offset);
             let adjusted = &mut self.adjusted_positions[term_index];
             adjusted.clear();
             adjusted.reserve(positions.len());

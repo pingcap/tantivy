@@ -1553,6 +1553,55 @@ fn single_document_phrase_with_slop_score_matches_segment_scorer() -> crate::Res
     Ok(())
 }
 
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn phrase_rejects_an_unrepresentable_offset_span_on_both_paths() {
+    let (schema, field) = text_schema();
+    let term = Term::from_field_text(field, "a");
+    let query = PhraseQuery::new_with_offset(vec![(0, term.clone()), (1usize << 63, term)]);
+    assert!(matches!(
+        query.weight(EnableScoring::disabled_from_schema(&schema)),
+        Err(TantivyError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        query.single_document_evaluator(SingleDocumentEvaluationContext::without_scoring(&schema)),
+        Err(TantivyError::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn phrase_aligns_large_offsets_without_overflowing_postings() -> crate::Result<()> {
+    let (schema, field) = text_schema();
+    let index = Index::create_in_ram(schema.clone());
+    let mut writer: IndexWriter = index.writer_for_tests()?;
+    let mut preparer = preparer_for_fields(&schema, index.tokenizers(), &[field])?;
+    let doc = doc!(field => "x a a b");
+    let prepared = preparer.prepare(&doc)?;
+    writer.add_document(doc)?;
+    writer.commit()?;
+    let searcher = index.reader()?.searcher();
+    let term = |text| Term::from_field_text(field, text);
+    for last in ["a", "b"] {
+        let mut query =
+            PhraseQuery::new_with_offset(vec![(0, term("a")), (u32::MAX as usize, term(last))]);
+        for (slop, expected) in [(0, false), (u32::MAX, true)] {
+            query.set_slop(slop);
+            let scorer = query
+                .weight(EnableScoring::disabled_from_searcher(&searcher))?
+                .scorer(searcher.segment_reader(0), 1.0)?;
+            assert_eq!(scorer.doc() != TERMINATED, expected);
+            let mut evaluator = query.single_document_evaluator(
+                SingleDocumentEvaluationContext::without_scoring(&schema),
+            )?;
+            assert_eq!(
+                evaluator.evaluate(&prepared)? != DocumentEvaluation::NoMatch,
+                expected
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn sloppy_phrase_frequencies_match_across_read_paths_and_scoring_modes() -> crate::Result<()> {
     let (schema, field) = text_schema();

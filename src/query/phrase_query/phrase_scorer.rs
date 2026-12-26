@@ -146,13 +146,13 @@ fn intersection(left: &mut Vec<u32>, right: &[u32]) {
     left.truncate(count);
 }
 
-/// Positions are aligned by adding max_query_offset - query_offset to each posting.
-/// Repeated terms use the first slot's list, so later slots subtract the offset difference.
+/// Each slot aligns raw positions by its own query offset, even when several
+/// occurrences of one term share a single posting list.
 struct Slot {
     posting: usize,
     first: usize,
     previous: Option<usize>,
-    offset_delta: i64,
+    shift: i64,
 }
 
 struct PositionWindow {
@@ -169,7 +169,7 @@ impl PositionWindow {
                 posting: i,
                 first: i,
                 previous: None,
-                offset_delta: 0,
+                shift: 0,
             })
             .collect();
         Self {
@@ -197,7 +197,7 @@ impl PositionWindow {
             let mut max = i64::MIN;
             for (i, slot) in self.slots.iter().enumerate() {
                 let positions = &self.positions[slot.first];
-                let mut required = lower + slot.offset_delta;
+                let mut required = lower - slot.shift;
                 if let Some(previous) = slot.previous {
                     // A document position cannot satisfy two occurrences of a term.
                     let prev = self.cursors[previous];
@@ -210,7 +210,7 @@ impl PositionWindow {
                         return count;
                     };
                     if i64::from(position) >= required {
-                        let aligned = i64::from(position) - slot.offset_delta;
+                        let aligned = i64::from(position) + slot.shift;
                         min = min.min(aligned);
                         max = max.max(aligned);
                         break;
@@ -247,7 +247,13 @@ impl PhraseMatcher {
     pub(crate) fn for_terms(terms: &[(usize, Term)], slop: u32) -> Self {
         let mut matcher = Self::new(terms.len(), slop);
         let mut seen = HashMap::with_capacity(terms.len());
-        for (i, (offset, term)) in terms.iter().enumerate() {
+        let max_offset = terms.last().unwrap().0;
+        // Custom gaps can be as wide as u32::MAX. Align them in i64, outside the
+        // posting decoder, so adding the offset cannot wrap a document position.
+        if matcher.window.is_none() && max_offset - terms[0].0 > terms.len() - 1 {
+            matcher.window = Some(PositionWindow::new(terms.len(), slop));
+        }
+        for (i, (_, term)) in terms.iter().enumerate() {
             if let Some(previous) = seen.insert(term, i) {
                 let window = matcher
                     .window
@@ -256,10 +262,23 @@ impl PhraseMatcher {
                 let slot = &mut window.slots[i];
                 slot.first = first;
                 slot.previous = Some(previous);
-                slot.offset_delta = (offset - terms[first].0) as i64;
+            }
+        }
+        if let Some(window) = &mut matcher.window {
+            for (slot, (offset, _)) in window.slots.iter_mut().zip(terms) {
+                slot.shift = (max_offset - offset) as i64;
             }
         }
         matcher
+    }
+
+    /// Only the exact intersection path reads pre-aligned postings.
+    pub(crate) fn posting_offset(&self, offset: usize) -> u32 {
+        if self.window.is_some() {
+            0
+        } else {
+            offset as u32
+        }
     }
 
     pub(crate) fn is_repeated(&self, i: usize) -> bool {
@@ -339,7 +358,11 @@ impl<TPostings: Postings> PhraseScorer<TPostings> {
             .into_iter()
             .enumerate()
             .map(|(ordinal, (offset, postings))| {
-                PostingsWithOffset::new(postings, (max_offset - offset) as u32, ordinal)
+                PostingsWithOffset::new(
+                    postings,
+                    matcher.posting_offset(max_offset - offset),
+                    ordinal,
+                )
             })
             .collect::<Vec<_>>();
         let mut intersection_docset = Intersection::new(postings_with_offsets);
