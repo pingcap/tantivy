@@ -78,10 +78,13 @@ impl PhraseQuery {
     /// Transposition is not a special case, in the example above A is moved 1 position and B is
     /// moved 1 position, so the slop is 2.
     ///
-    /// As a result slop works in both directions, so the order of the terms may changed as long as
-    /// they respect the slop.
+    /// Subtracting each term's query offset from its position in the document aligns an exact
+    /// phrase at a single point. The difference between the largest and smallest aligned positions
+    /// must be at most the slop.
     ///
-    /// By default the slop is 0 meaning query terms need to be adjacent.
+    /// Repeated terms require distinct positions. A match consumes one occurrence per
+    /// query slot, so overlapping matches such as "a a" in "a a a" are counted twice.
+    /// By default the slop is 0, preserving the query's relative token offsets.
     pub fn set_slop(&mut self, value: u32) {
         self.slop = value;
     }
@@ -199,7 +202,7 @@ impl Query for PhraseQuery {
             phrase_terms: self.phrase_terms.clone(),
             max_offset,
             adjusted_positions: vec![Vec::new(); self.phrase_terms.len()],
-            matcher: PhraseMatcher::new(self.phrase_terms.len(), self.slop),
+            matcher: PhraseMatcher::for_terms(&self.phrase_terms, self.slop),
             field: self.field,
             has_fieldnorms: field_entry.has_fieldnorms(),
             bm25_weight,
@@ -233,6 +236,10 @@ impl SingleDocumentEvaluator for PhraseSingleDocumentEvaluator {
         document: &dyn SingleDocument,
     ) -> crate::Result<DocumentEvaluation> {
         for (term_index, (offset, term)) in self.phrase_terms.iter().enumerate() {
+            if self.matcher.is_repeated(term_index) {
+                // Later occurrences use the first slot's positions and their own query offset.
+                continue;
+            }
             let Some(term_info) = document.term_info(term) else {
                 return Ok(DocumentEvaluation::NoMatch);
             };
@@ -270,10 +277,10 @@ impl SingleDocumentEvaluator for PhraseSingleDocumentEvaluator {
             }
         }
 
-        let adjusted_positions = &self.adjusted_positions;
+        let adjusted_positions = &mut self.adjusted_positions;
         let load_positions = |index: usize, output: &mut Vec<u32>| {
-            output.clear();
-            output.extend_from_slice(&adjusted_positions[index]);
+            // Each distinct term is loaded at most once per evaluation.
+            std::mem::swap(output, &mut adjusted_positions[index]);
         };
         let Some(bm25_weight) = &self.bm25_weight else {
             return if self.matcher.phrase_exists(load_positions) {
