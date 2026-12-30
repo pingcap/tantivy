@@ -327,6 +327,50 @@ fn single_document_fuzzy_evaluation_matches_segment_scorer() -> crate::Result<()
 }
 
 #[test]
+fn single_document_fuzzy_prefix_keeps_earlier_match() -> crate::Result<()> {
+    use crate::collector::DocSetCollector;
+    use crate::DocAddress;
+
+    let (schema, field) = text_schema();
+    let index = Index::create_in_ram(schema.clone());
+    let mut writer: IndexWriter = index.writer_for_tests()?;
+    let words = ["ste", "step", "steps", "store", "other"];
+    for word in words {
+        writer.add_document(doc!(field => word))?;
+    }
+    writer.commit()?;
+    let searcher = index.reader()?.searcher();
+    let mut preparer = preparer_for_fields(&schema, index.tokenizers(), &[field])?;
+
+    // Deleting "or" from "store" gives "ste", a prefix of both "step" and "steps".
+    let term = Term::from_field_text(field, "store");
+    let cases = [
+        (
+            FuzzyTermQuery::new_prefix(term.clone(), 2, false),
+            vec!["ste", "step", "steps", "store"],
+        ),
+        (
+            FuzzyTermQuery::new_prefix(term.clone(), 1, false),
+            vec!["store"],
+        ),
+        (FuzzyTermQuery::new(term, 2, false), vec!["ste", "store"]),
+    ];
+    for (query, expected) in cases {
+        let hits = searcher.search(&query, &DocSetCollector)?;
+        let mut evaluator = query
+            .single_document_evaluator(SingleDocumentEvaluationContext::without_scoring(&schema))?;
+        for (id, word) in words.into_iter().enumerate() {
+            let prepared = preparer.prepare(&doc!(field => word))?;
+            let single = matches!(evaluator.evaluate(&prepared)?, DocumentEvaluation::Match(_));
+            let indexed = hits.contains(&DocAddress::new(0, id as u32));
+            let matched = expected.contains(&word);
+            assert_eq!((indexed, single), (matched, matched), "{query:?} {word}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn single_document_fuzzy_json_path_is_filtered() -> crate::Result<()> {
     let mut schema_builder = Schema::builder();
     let attributes = schema_builder.add_json_field("attributes", TEXT);
