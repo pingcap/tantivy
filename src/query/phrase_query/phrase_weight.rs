@@ -1,4 +1,4 @@
-use super::PhraseScorer;
+use super::{PhraseMatcher, PhraseScorer};
 use crate::fieldnorm::FieldNormReader;
 use crate::index::SegmentReader;
 use crate::postings::SegmentPostings;
@@ -73,11 +73,12 @@ impl PhraseWeight {
                 }
             }
         }
-        Ok(Some(PhraseScorer::new(
+        Ok(Some(PhraseScorer::with_matcher(
             term_postings_list,
             similarity_weight_opt,
             fieldnorm_reader,
-            self.slop,
+            PhraseMatcher::for_terms(&self.phrase_terms, self.slop),
+            0,
         )))
     }
 
